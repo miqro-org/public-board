@@ -4,6 +4,8 @@ name: Build macOS Installer
 # 分钟数从私有仓 tag 构建 dmg/zip，只补 macOS 资产，不覆盖已有 Windows 包。
 
 on:
+  push:
+    branches: [feat/build-mac-v0.44.0]
   workflow_dispatch:
     inputs:
       ref:
@@ -19,7 +21,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-mac-${{ inputs.tag }}
+  group: build-mac-${{ inputs.tag || 'v0.44.0' }}
   cancel-in-progress: true
 
 jobs:
@@ -37,7 +39,7 @@ jobs:
           chmod 600 "$HOME/.ssh/private_repo"
           ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth 1 --branch "${{ inputs.ref }}" \
+          git clone --depth 1 --branch "${{ inputs.ref || 'v0.44.0' }}" \
             git@github.com:miqro-org/MiqroForge-Desktop.git private
 
       - name: Setup Node.js
@@ -79,7 +81,7 @@ jobs:
       - name: Upload macOS assets to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'v0.44.0' }}
         run: |
           set -euo pipefail
           gh release upload "$TAG" \
