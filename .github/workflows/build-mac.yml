@@ -1,0 +1,89 @@
+name: Build macOS Installer
+
+# 公开仓兜底：私有仓 macOS runner 排队被取消时，用 public-board 的免费 macOS
+# 分钟数从私有仓 tag 构建 dmg/zip，只补 macOS 资产，不覆盖已有 Windows 包。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiQroForge-Desktop 的分支或标签'
+        required: true
+        default: 'v0.44.0'
+      tag:
+        description: 'public-board 的 Release tag'
+        required: true
+        default: 'v0.44.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-mac-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Clone private repo with deploy key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "${{ inputs.ref }}" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: private/apps/desktop/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        working-directory: private
+        run: |
+          uv sync --all-extras
+          cd apps/desktop && npm ci
+
+      - name: Build macOS installers
+        working-directory: private/apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:mac
+
+      - name: Normalize update metadata asset names
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in private/dist-new/latest*.yml; do
+            [ -f "$f" ] || continue
+            sed -i '' 's/MiQroForge Desktop/MiQroForge.Desktop/g; s/MiQroForge.Desktop Setup /MiQroForge.Desktop.Setup./g' "$f"
+          done
+
+      - name: Upload macOS assets to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            private/dist-new/*.dmg \
+            private/dist-new/*-mac.zip \
+            private/dist-new/latest-mac.yml \
+            --repo "${{ github.repository }}" --clobber
