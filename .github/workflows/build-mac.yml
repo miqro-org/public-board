@@ -1,28 +1,33 @@
 name: Build macOS Installer
 
 # 公开仓兜底：私有仓 macOS runner 排队被取消时，用 public-board 的免费 macOS
-# 分钟数从私有仓 tag 构建 dmg/zip，只补 macOS 资产，不覆盖已有 Windows 包。
+# 分钟数从私有仓分支/标签构建 dmg/zip，只补 macOS 资产，不覆盖已有 Windows 包。
+# demo 构建会从 QRAFT_DEMO_TOKEN_JSON secret 写入内置回退账号（随安装包分发）。
 
 on:
   push:
-    branches: [feat/build-mac-v0.44.0]
+    branches: [feat/build-mac-demo3]
   workflow_dispatch:
     inputs:
       ref:
-        description: '私有仓 MiQroForge-Desktop 的分支或标签'
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
         required: true
-        default: 'v0.44.0'
+        default: 'fix/openui-prompt-unbound'
       tag:
         description: 'public-board 的 Release tag'
         required: true
-        default: 'v0.44.0'
+        default: 'v0.44.0-demo.3'
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-mac-${{ inputs.tag || 'v0.44.0' }}
+  group: build-mac-${{ inputs.tag || 'v0.44.0-demo.3' }}
   cancel-in-progress: true
+
+env:
+  SOURCE_REF: ${{ inputs.ref || 'fix/openui-prompt-unbound' }}
+  RELEASE_TAG: ${{ inputs.tag || 'v0.44.0-demo.3' }}
 
 jobs:
   build-mac:
@@ -39,7 +44,7 @@ jobs:
           chmod 600 "$HOME/.ssh/private_repo"
           ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth 1 --branch "${{ inputs.ref || 'v0.44.0' }}" \
+          git clone --depth 1 --branch "$SOURCE_REF" \
             git@github.com:miqro-org/MiqroForge-Desktop.git private
 
       - name: Setup Node.js
@@ -63,11 +68,41 @@ jobs:
           uv sync --all-extras
           cd apps/desktop && npm ci
 
+      - name: Stage built-in demo fallback account
+        shell: bash
+        env:
+          DEMO_TOKEN_JSON: ${{ secrets.QRAFT_DEMO_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEMO_TOKEN_JSON" ]; then
+            echo "::error::QRAFT_DEMO_TOKEN_JSON secret is missing" >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$DEMO_TOKEN_JSON" > "$RUNNER_TEMP/qraft-fallback-token.json"
+          echo "MIQI_QRAFT_DEMO_TOKEN_FILE=$RUNNER_TEMP/qraft-fallback-token.json" >> "$GITHUB_ENV"
+          echo "MIQI_QRAFT_DEMO_BASE_URL=http://192.168.40.70:8000/api" >> "$GITHUB_ENV"
+
       - name: Build macOS installers
         working-directory: private/apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run build:mac
+
+      - name: Verify bundled demo account
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(private/dist-new/*-mac.zip)
+          [ "${#zips[@]}" -ge 2 ] || { echo "expected x64 + arm64 mac zips, got: ${#zips[@]}"; exit 1; }
+          for z in "${zips[@]}"; do
+            unzip -l "$z" | grep -q 'qraft-demo/qraft-post-fallback-token.json' \
+              || { echo "missing bundled demo token in $z"; exit 1; }
+            unzip -l "$z" | grep -q 'qraft-demo/qraft-post-fallback.json' \
+              || { echo "missing bundled demo config in $z"; exit 1; }
+            echo "demo bundle verified in $z"
+          done
 
       - name: Normalize update metadata asset names
         shell: bash
@@ -81,10 +116,9 @@ jobs:
       - name: Upload macOS assets to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || 'v0.44.0' }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" \
+          gh release upload "$RELEASE_TAG" \
             private/dist-new/*.dmg \
             private/dist-new/*-mac.zip \
             private/dist-new/latest-mac.yml \
