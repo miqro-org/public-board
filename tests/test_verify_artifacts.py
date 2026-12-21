@@ -158,6 +158,40 @@ class VerifyArtifactsTests(unittest.TestCase):
         self.assertEqual(result["demo"]["baseUrl"], va.DEFAULT_BASE_URL)
         self.assertTrue(result["demo"]["accessToken"])
 
+    def test_win_dist_accepts_electron_builder_local_names(self) -> None:
+        _make_win_dist(self.root)
+        renames = {
+            "MiQroForge.Desktop.1.2.3.exe": "MiQroForge Desktop 1.2.3.exe",
+            "MiQroForge.Desktop.1.2.3.msi": "MiQroForge Desktop 1.2.3.msi",
+            "MiQroForge.Desktop-1.2.3-win.zip": "MiQroForge Desktop-1.2.3-win.zip",
+        }
+        for old, new in renames.items():
+            (self.root / old).rename(self.root / new)
+        result = va.verify_win_dist(self.root)
+        self.assertEqual(result["version"], "1.2.3")
+        self.assertTrue(result["demo"]["accessToken"])
+
+    def test_win_dist_rejects_ambiguous_or_wrong_zip_name(self) -> None:
+        _make_win_dist(self.root)
+        shutil.copyfile(
+            self.root / "MiQroForge.Desktop.1.2.3.exe",
+            self.root / "MiQroForge Desktop 1.2.3.exe",
+        )
+        with self.assertRaisesRegex(va.VerificationError, "命名冲突"):
+            va.verify_win_dist(self.root)
+        (self.root / "MiQroForge Desktop 1.2.3.exe").unlink()
+        (self.root / "MiQroForge.Desktop-1.2.3-win.zip").rename(
+            self.root / "MiQroForge.Desktop-9.9.9-win.zip"
+        )
+        with self.assertRaisesRegex(va.VerificationError, "Windows zip 不存在"):
+            va.verify_win_dist(self.root)
+        with self.assertRaisesRegex(va.VerificationError, "Windows zip 名称不符合版本"):
+            va._verify_win_zip(
+                self.root / "MiQroForge.Desktop-9.9.9-win.zip",
+                va.DEFAULT_BASE_URL,
+                "1.2.3",
+            )
+
     def test_win_zip_missing_demo_token_fails(self) -> None:
         _make_win_dist(self.root)
         zip_path = self.root / "MiQroForge.Desktop-1.2.3-win.zip"
