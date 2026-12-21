@@ -203,9 +203,14 @@ def _verify_win_zip(path: Path, expected_base_url: str, expected_version: str | 
     if not path.is_file():
         _fail(f"Windows zip 不存在: {path.name}")
     if expected_version:
-        expected_name = f"MiQroForge.Desktop-{expected_version}-win.zip"
-        if path.name != expected_name:
-            _fail(f"Windows zip 名称不符合版本：期望 {expected_name}，实际 {path.name}")
+        expected_names = {
+            f"MiQroForge.Desktop-{expected_version}-win.zip",
+            f"MiQroForge Desktop-{expected_version}-win.zip",
+        }
+        if path.name not in expected_names:
+            _fail(
+                f"Windows zip 名称不符合版本：期望 {' 或 '.join(sorted(expected_names))}，实际 {path.name}"
+            )
     with zipfile.ZipFile(path) as zf:
         _verify_zip_structure(zf)
         names = set(zf.namelist())
@@ -263,6 +268,19 @@ def _check_large_file(path: Path, label: str) -> None:
         _fail(f"{label} 大小异常: {path.name} ({path.stat().st_size} 字节)")
 
 
+def _resolve_asset(dist_dir: Path, canonical_name: str, raw_name: str | None = None) -> Path:
+    """electron-builder writes spaces in names, GitHub releases turn them into dots."""
+    canonical = dist_dir / canonical_name
+    if raw_name is None or raw_name == canonical_name:
+        return canonical
+    raw = dist_dir / raw_name
+    if canonical.is_file() and raw.is_file():
+        _fail(f"资产命名冲突：同时存在 {canonical_name} 与 {raw_name}")
+    if raw.is_file():
+        return raw
+    return canonical
+
+
 def verify_win_dist(
     dist_dir: Path,
     expected_base_url: str = DEFAULT_BASE_URL,
@@ -278,9 +296,19 @@ def verify_win_dist(
     msi = f"MiQroForge.Desktop.{version}.msi"
     win_zip = f"MiQroForge.Desktop-{version}-win.zip"
     _check_large_file(dist_dir / setup_name, "NSIS 安装包")
-    _check_large_file(dist_dir / portable, "便携版 exe")
-    _check_large_file(dist_dir / msi, "MSI 安装包")
-    demo = _verify_win_zip(dist_dir / win_zip, expected_base_url, version)
+    _check_large_file(
+        _resolve_asset(dist_dir, portable, f"MiQroForge Desktop {version}.exe"),
+        "便携版 exe",
+    )
+    _check_large_file(
+        _resolve_asset(dist_dir, msi, f"MiQroForge Desktop {version}.msi"),
+        "MSI 安装包",
+    )
+    demo = _verify_win_zip(
+        _resolve_asset(dist_dir, win_zip, f"MiQroForge Desktop-{version}-win.zip"),
+        expected_base_url,
+        version,
+    )
     return {"target": "win", "version": version, "files": files, "demo": demo}
 
 
