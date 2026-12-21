@@ -283,7 +283,7 @@ jobs:
     name: publish-release
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Download installers
         uses: actions/download-artifact@v4
@@ -308,7 +308,32 @@ jobs:
             if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
             gh release create "$TAG" "${args[@]}"
           fi
-          gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+          # GitHub Release 会把文件名里的空格替换成点号；上传前先统一规范化，
+          # 保证 --clobber 能匹配已有资产，也避免重跑时出现两套命名。
+          for path in dist/*; do
+            base=$(basename "$path")
+            normalized=${base// /.}
+            if [ "$normalized" != "$base" ]; then
+              mv "$path" "$(dirname "$path")/$normalized"
+            fi
+          done
+          # 大文件上传偶尔会遇到 GitHub HTTP 408/超时，逐个文件重试。
+          for file in dist/*; do
+            [ -f "$file" ] || continue
+            uploaded=0
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$file" --repo "${{ github.repository }}" --clobber; then
+                uploaded=1
+                break
+              fi
+              echo "::warning::upload attempt $attempt failed for $file; retrying" >&2
+              sleep $((attempt * 15))
+            done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "::error::failed to upload $file after 3 attempts" >&2
+              exit 1
+            fi
+          done
 
   verify-release:
     name: verify-published-release
