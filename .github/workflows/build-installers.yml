@@ -29,8 +29,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unit-tests:
+    name: artifact-verifier-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout public-board scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run artifact verifier unit tests
+        run: python -m unittest discover -s tests -v
+
   build:
     name: build-${{ matrix.target }}
+    needs: unit-tests
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -42,6 +61,11 @@ jobs:
           - os: macos-latest
             target: mac
     steps:
+      - name: Checkout public-board scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Clone private repo with deploy key
         shell: bash
         run: |
@@ -113,37 +137,83 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run build:mac
 
-      # 防回归：确认最终 zip 产物里确实带上了内置演示账号文件，而不是静默漏打。
-      - name: Verify bundled demo account
+      # 更新元数据门禁：latest*.yml 的名称、sha512、size 必须与磁盘产物逐字节一致。
+      - name: Verify update feed metadata
         shell: bash
+        working-directory: private/apps/desktop
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
+          if [ "$TARGET" = "mac" ]; then channel=latest-mac; else channel=latest; fi
+          node scripts/verify-update-feed.mjs ../../dist-new "$channel"
+
+      # 公开仓产物校验：安装包/压缩包完整性、内置账号配置与 token 有效期/一致性、
+      # macOS Info.plist 版本、更新元数据哈希等（脚本与单元测试都在公开仓 tests/scripts）。
+      - name: Verify packaged artifacts
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python scripts/verify_artifacts.py private/dist-new --target "$TARGET"
+
+      # macOS DMG 也要打开核对内容，避免 zip 正常但 dmg 漏打资源。
+      - name: Verify macOS DMG contents
+        if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dmg in private/dist-new/*.dmg; do
+            mnt=$(mktemp -d)
+            cleanup() { hdiutil detach "$mnt" >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; }
+            trap cleanup EXIT
+            hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt" "$dmg" >/dev/null
+            app="$mnt/MiQroForge Desktop.app"
+            test -x "$app/Contents/MacOS/MiQroForge Desktop"
+            test -f "$app/Contents/Resources/miqi-bridge"
+            test -f "$app/Contents/Resources/app.asar"
+            test -f "$app/Contents/Resources/qraft-demo/qraft-post-fallback-token.json"
+            test -f "$app/Contents/Resources/qraft-demo/qraft-post-fallback.json"
+            test -f "$app/Contents/Resources/qraft-demo/config.json"
+            cleanup
+            trap - EXIT
+            echo "dmg contents verified: $dmg"
+          done
+
+      # 打包版 E2E（Windows）：静默安装真实的 NSIS Setup 到临时目录，再启动安装后的
+      # 可执行文件，校验内置账号首次启动落盘、免登录进入我的任务并提交成果。
+      - name: Install Windows installer for E2E
+        if: matrix.target == 'win'
+        shell: bash
+        env:
+          MIQI_PACKAGED_APP_DIR: ${{ runner.temp }}/packaged-win
+        run: |
+          set -euo pipefail
           python - <<'PY'
           import glob
           import os
-          import zipfile
+          import shutil
+          import subprocess
 
-          target = os.environ['TARGET']
-          pattern = 'private/dist-new/*-mac.zip' if target == 'mac' else 'private/dist-new/*-win.zip'
-          zips = sorted(glob.glob(pattern))
-          expected = 2 if target == 'mac' else 1
-          if len(zips) < expected:
-              raise SystemExit(f'expected {expected} {target} zip(s), got {len(zips)}: {zips}')
-          required = (
-              'qraft-demo/qraft-post-fallback-token.json',
-              'qraft-demo/qraft-post-fallback.json',
-          )
-          for path in zips:
-              with zipfile.ZipFile(path) as zf:
-                  names = zf.namelist()
-              for suffix in required:
-                  if not any(name.endswith(suffix) for name in names):
-                      raise SystemExit(f'missing bundled demo account file {suffix} in {path}')
-              print(f'demo bundle verified in {path}')
+          target = os.path.normpath(os.environ['MIQI_PACKAGED_APP_DIR'])
+          shutil.rmtree(target, ignore_errors=True)
+          os.makedirs(target, exist_ok=True)
+          setups = sorted(glob.glob('private/dist-new/MiQroForge.Desktop.Setup.*.exe'))
+          if not setups:
+              raise SystemExit('missing Windows Setup installer')
+          subprocess.run([setups[0], '/S', f'/D={target}'], check=True, timeout=300)
+          exe = os.path.join(target, 'MiQroForge Desktop.exe')
+          if not os.path.isfile(exe):
+              raise SystemExit(f'installed exe missing: {exe}')
+          for rel in (
+              'resources/qraft-demo/qraft-post-fallback-token.json',
+              'resources/qraft-demo/qraft-post-fallback.json',
+              'resources/qraft-demo/config.json',
+          ):
+              if not os.path.isfile(os.path.join(target, rel)):
+                  raise SystemExit(f'installed resource missing: {rel}')
+          print(f'installed {setups[0]} -> {target}')
           PY
 
-      # 打包版 E2E：解压 Windows 产物真实启动，校验内置账号首次启动落盘并提交成果。
       # 平台接口走 spec 内置本地 mock；旧 tag 没有该 spec 时跳过，保持可重跑。
       - name: Run packaged demo fallback E2E (Windows)
         if: matrix.target == 'win'
@@ -159,21 +229,36 @@ jobs:
             echo "::warning::private ref 不包含 packaged-demo-fallback.spec.ts，跳过打包版 E2E"
             exit 0
           fi
-          python - <<'PY'
-          import glob
-          import os
-          import shutil
-          import zipfile
+          npx playwright test --config=playwright.config.ts --project=electron \
+            tests/e2e/packaged-demo-fallback.spec.ts --reporter=list
 
-          target = os.environ['MIQI_PACKAGED_APP_DIR']
-          shutil.rmtree(target, ignore_errors=True)
-          os.makedirs(target, exist_ok=True)
-          zips = sorted(glob.glob('../../dist-new/*-win.zip'))
-          if not zips:
-              raise SystemExit('missing Windows zip artifact')
-          zipfile.ZipFile(zips[0]).extractall(target)
-          print(f'extracted {zips[0]} -> {target}')
-          PY
+      # 打包版 E2E（macOS）：按运行机架构解压对应的 mac zip，真实启动 .app。
+      - name: Run packaged demo fallback E2E (macOS)
+        if: matrix.target == 'mac'
+        shell: bash
+        timeout-minutes: 15
+        working-directory: private/apps/desktop
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+        run: |
+          set -euo pipefail
+          if [ ! -f tests/e2e/packaged-demo-fallback.spec.ts ]; then
+            echo "::warning::private ref 不包含 packaged-demo-fallback.spec.ts，跳过打包版 E2E"
+            exit 0
+          fi
+          arch=$(uname -m)
+          case "$arch" in
+            arm64) suffix=arm64 ;;
+            x86_64) suffix=x64 ;;
+            *) echo "unsupported macOS arch: $arch" >&2; exit 1 ;;
+          esac
+          zip_file=$(ls ../../dist-new/*-${suffix}-mac.zip)
+          target="$RUNNER_TEMP/packaged-mac"
+          rm -rf "$target"
+          mkdir -p "$target"
+          ditto -x -k "$zip_file" "$target"
+          xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+          export MIQI_PACKAGED_APP_DIR="$target"
           npx playwright test --config=playwright.config.ts --project=electron \
             tests/e2e/packaged-demo-fallback.spec.ts --reporter=list
 
@@ -224,3 +309,37 @@ jobs:
             gh release create "$TAG" "${args[@]}"
           fi
           gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+
+  verify-release:
+    name: verify-published-release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout public-board scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download published release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf downloaded
+          mkdir -p downloaded
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir downloaded
+          ls -lh downloaded
+
+      - name: Verify published release artifacts
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python scripts/verify_artifacts.py downloaded --target release --tag "$TAG"
