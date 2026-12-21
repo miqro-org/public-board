@@ -3,6 +3,7 @@ name: Build Installers
 # 在 public-board（公开仓）里用只读 deploy key 克隆私有仓 MiQroForge-Desktop，
 # 在 GitHub Actions 上构建 Windows / macOS 全部安装包，并发布到本仓的 Release。
 # 公开仓的 Actions 分钟数不占用私有仓额度。
+# 安装包必须内置演示回退账号（QRAFT_DEMO_TOKEN_JSON secret 注入，缺少直接失败）。
 
 on:
   workflow_dispatch:
@@ -75,6 +76,29 @@ jobs:
           uv sync --all-extras
           cd apps/desktop && npm ci
 
+      # 与私有仓 release.yml 的正式发版保持一致：把内置演示账号 token 写到临时文件，
+      # 通过 GITHUB_ENV 传给下面的 npm run build:*（其中的 prepare-qraft-demo.mjs
+      # 会读取 MIQI_QRAFT_DEMO_TOKEN_FILE 并打进 resources/qraft-demo）。
+      - name: Stage built-in demo fallback account
+        shell: bash
+        env:
+          DEMO_TOKEN_JSON: ${{ secrets.QRAFT_DEMO_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEMO_TOKEN_JSON:-}" ]; then
+            echo "::error title=内置演示账号未配置::缺少 secret QRAFT_DEMO_TOKEN_JSON，拒绝构建不带内置账号的安装包" >&2
+            exit 1
+          fi
+          umask 077
+          TOKEN_FILE="$RUNNER_TEMP/qraft-fallback-token.json"
+          printf '%s' "$DEMO_TOKEN_JSON" > "$TOKEN_FILE"
+          # Windows runner 的 $RUNNER_TEMP 是反斜杠路径，转成 Node 与后续 pwsh 步骤都能稳定读取的格式。
+          TOKEN_FILE_ENV=$(cygpath -m "$TOKEN_FILE" 2>/dev/null || printf '%s' "$TOKEN_FILE")
+          {
+            echo "MIQI_QRAFT_DEMO_TOKEN_FILE=$TOKEN_FILE_ENV"
+            echo "MIQI_QRAFT_DEMO_BASE_URL=http://192.168.40.70:8000/api"
+          } >> "$GITHUB_ENV"
+
       - name: Build Windows installers
         if: matrix.target == 'win'
         working-directory: private/apps/desktop
@@ -89,6 +113,36 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run build:mac
 
+      # 防回归：确认最终 zip 产物里确实带上了内置演示账号文件，而不是静默漏打。
+      - name: Verify bundled demo account
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python - <<'PY'
+          import glob
+          import os
+          import zipfile
+
+          target = os.environ['TARGET']
+          pattern = 'private/dist-new/*-mac.zip' if target == 'mac' else 'private/dist-new/*-win.zip'
+          zips = sorted(glob.glob(pattern))
+          expected = 2 if target == 'mac' else 1
+          if len(zips) < expected:
+              raise SystemExit(f'expected {expected} {target} zip(s), got {len(zips)}: {zips}')
+          required = (
+              'qraft-demo/qraft-post-fallback-token.json',
+              'qraft-demo/qraft-post-fallback.json',
+          )
+          for path in zips:
+              with zipfile.ZipFile(path) as zf:
+                  names = zf.namelist()
+              for suffix in required:
+                  if not any(name.endswith(suffix) for name in names):
+                      raise SystemExit(f'missing bundled demo account file {suffix} in {path}')
+              print(f'demo bundle verified in {path}')
+          PY
+
       - name: Upload installers as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -100,6 +154,11 @@ jobs:
             private/dist-new/*.zip
             private/dist-new/*.dmg
             private/dist-new/latest*.yml
+
+      - name: Remove temp demo token
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/qraft-fallback-token.json"
 
   publish:
     name: publish-release
@@ -120,8 +179,9 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          NOTES='公开镜像：本页仅提供安装包下载。
-          macOS：Apple Silicon（M1/M2/M3/M4）下载 arm64 的 dmg；Intel 下载不带 arm64 后缀的 dmg。'
+          NOTES='公开镜像：本页仅提供内部构建的安装包下载。
+          macOS：Apple Silicon（M 系列芯片，包括 M1/M2/M3/M4/M5）下载文件名带 arm64 的 dmg；Intel 下载文件名带 x64 的 dmg。
+          安装包内置演示回退账号，安装后可直接体验「我的任务」上传成果。'
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "release exists; keeping existing notes"
           else
