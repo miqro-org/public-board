@@ -143,6 +143,40 @@ jobs:
               print(f'demo bundle verified in {path}')
           PY
 
+      # 打包版 E2E：解压 Windows 产物真实启动，校验内置账号首次启动落盘并提交成果。
+      # 平台接口走 spec 内置本地 mock；旧 tag 没有该 spec 时跳过，保持可重跑。
+      - name: Run packaged demo fallback E2E (Windows)
+        if: matrix.target == 'win'
+        shell: bash
+        timeout-minutes: 15
+        working-directory: private/apps/desktop
+        env:
+          MIQI_PACKAGED_APP_DIR: ${{ runner.temp }}/packaged-win
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+        run: |
+          set -euo pipefail
+          if [ ! -f tests/e2e/packaged-demo-fallback.spec.ts ]; then
+            echo "::warning::private ref 不包含 packaged-demo-fallback.spec.ts，跳过打包版 E2E"
+            exit 0
+          fi
+          python - <<'PY'
+          import glob
+          import os
+          import shutil
+          import zipfile
+
+          target = os.environ['MIQI_PACKAGED_APP_DIR']
+          shutil.rmtree(target, ignore_errors=True)
+          os.makedirs(target, exist_ok=True)
+          zips = sorted(glob.glob('../../dist-new/*-win.zip'))
+          if not zips:
+              raise SystemExit('missing Windows zip artifact')
+          zipfile.ZipFile(zips[0]).extractall(target)
+          print(f'extracted {zips[0]} -> {target}')
+          PY
+          npx playwright test --config=playwright.config.ts --project=electron \
+            tests/e2e/packaged-demo-fallback.spec.ts --reporter=list
+
       - name: Upload installers as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
