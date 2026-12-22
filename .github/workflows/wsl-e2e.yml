@@ -1,0 +1,171 @@
+name: WSL E2E
+
+# 私有仓 MiqroForge-Desktop 的 Windows WSL E2E 在 public-board（公开仓）里跑：
+# 私有仓托管 runner 自 2026-12-18 起被账户计费阻断，仓库也没有 Windows 自托管 runner。
+# 用只读 deploy key 克隆私有仓指定分支/标签，在 windows-latest 上执行与私有仓
+# .github/workflows/python-tests.yml 的 wsl-e2e job 相同的步骤（改动两边同步）。
+# 触发方式：维护者手动 workflow_dispatch（输入私有仓分支或标签）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
+        required: true
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wsl-e2e-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wsl-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    defaults:
+      run:
+        working-directory: private/apps/desktop
+    steps:
+      - name: Clone private repo with deploy key
+        working-directory: .
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$PRIVATE_REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: private/apps/desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: |
+          npm ci
+          pip install uv
+          cd ../.. && uv sync
+
+      - name: Install Playwright browsers
+        run: npx playwright install chromium --with-deps
+
+      - name: Build renderer
+        id: build
+        run: npm run build
+
+      - name: Generate config.json
+        shell: bash
+        run: |
+          mkdir -p ~/.forge
+          cat > ~/.forge/config.json << 'CONFEOF'
+          {
+            "providers": {
+              "siliconflow": {
+                "apiKey": "${{ secrets.DEEPSEEK_API_KEY }}",
+                "apiBase": "${{ secrets.DEEPSEEK_API_BASE }}",
+                "extraHeaders": null
+              }
+            },
+            "agents": {
+              "defaults": {
+                "model": "deepseek-flash",
+                "maxTokens": 393216,
+                "temperature": 0.1,
+                "maxToolIterations": 10,
+                "runtime": "app_server"
+              },
+              "commandApproval": { "enabled": false }
+            },
+            "tools": {
+              "web": {
+                "search": { "provider": "brave", "apiKey": "${{ secrets.BRAVE_API_KEY }}", "maxResults": 3 },
+                "fetch": { "provider": "builtin" }
+              },
+              "exec": { "timeout": 30, "envPassthrough": [] }
+            }
+          }
+          CONFEOF
+
+      # ── E2E: MiQroForge auto-installs WSL via installAndProvision ───────
+      - name: Run WSL one-click-install E2E (MiQroForge auto-installs WSL)
+        if: steps.build.outcome == 'success'
+        run: |
+          npx playwright test --config=playwright.config.ts --project=electron wsl-one-click-install.spec.ts --workers=1
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_API_BASE: ${{ secrets.DEEPSEEK_API_BASE }}
+        timeout-minutes: 15
+
+      # ── Fallback: ensure WSL + sandbox distro ready ──────────────
+      - name: Install WSL Ubuntu distro (fallback)
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "Installing WSL Ubuntu..."
+          wsl --install -d Ubuntu --no-launch
+          Write-Host "Initializing WSL user..."
+          wsl -d Ubuntu -- bash -c "id -u miqi 2>/dev/null || useradd -m miqi"
+          wsl -d Ubuntu -- bash -c "mkdir -p /tmp/miqi-sandboxes && chmod 777 /tmp/miqi-sandboxes"
+          Write-Host "WSL distro list:"
+          wsl -l -v
+
+      - name: Clean sandbox state (force auto-export)
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "Removing bubblewrap from Ubuntu..."
+          wsl -d Ubuntu -u root -- bash -c "apt-get remove -y -qq bubblewrap 2>/dev/null; echo done"
+          Write-Host "Unregistering AIShadowSandbox if exists..."
+          wsl --unregister AIShadowSandbox 2>$null; echo "cleaned"
+          Write-Host "WSL after cleanup:"
+          wsl -l -v
+
+      # ── Sandbox E2E (WSL must be ready after our tests) ──────────
+      - name: Run sandbox E2E tests (WSL)
+        if: always()
+        continue-on-error: true  # known flaky — don't fail the job
+        run: |
+          npx playwright test --config=playwright.config.ts --project=electron sandbox-exec.spec.ts sandbox-toggle.spec.ts --workers=1
+        env:
+          MIQI_RUN_SANDBOX_E2E: '1'
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_API_BASE: ${{ secrets.DEEPSEEK_API_BASE }}
+          BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}
+        timeout-minutes: 20
+
+      # ── WSL status page (disk accounting #1157 + platform guidance #1171) ─
+      - name: Run WSL status page E2E (#1157/#1171)
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          npx playwright test --config=playwright.config.ts --project=electron wsl-status-page.spec.ts --workers=1
+        timeout-minutes: 10
+
+      # ── Windows-only E2E (#1196) ─────────────────────────────────
+      - name: Run Windows-only E2E (#1196)
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          npx playwright test --config=playwright.config.ts --project=electron open-external-path-security.spec.ts --workers=1
+        timeout-minutes: 10
+
+      - name: Upload Playwright report (WSL E2E)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-wsl-e2e
+          path: private/apps/desktop/test-results/
+          retention-days: 7
