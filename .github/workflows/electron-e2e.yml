@@ -1,0 +1,186 @@
+name: Electron E2E
+
+# 私有仓 MiqroForge-Desktop 的 Linux Electron E2E 在 public-board（公开仓）里跑：
+# 私有仓托管 runner 自 2026-12-18 起被账户计费阻断，自托管 NUC runner 又与其它
+# 服务共享机器（apt 锁/外网源都踩过坑）。用只读 deploy key 克隆私有仓指定分支/
+# 标签，在 ubuntu-latest 上执行与私有仓 desktop-ci.yml 的 electron-e2e 相同的步骤
+# （改动两边同步）。
+# 触发方式：维护者手动 workflow_dispatch（输入私有仓分支或标签）。
+#
+# 不向公开仓上传失败 artifact：本套件含真实账号用例，公开仓 artifact 对所有人可见；
+# 失败详情只在本次 job 日志里（公开仓 job 日志本身也是公开的，spec 已关闭账号类用例
+# 的截图/录屏/trace）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
+        required: true
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: electron-e2e-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  electron-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Clone private repo with deploy key
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$PRIVATE_REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: private/apps/desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        working-directory: private/apps/desktop
+        run: |
+          npm ci
+          pip install uv
+          cd ../.. && uv sync
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap xvfb
+
+      - name: Install SURE (official v0.1.2, checksum pinned)
+        shell: bash
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/sure.tar.gz" \
+            https://github.com/lichman0405/SURE/releases/download/v0.1.2/sure-0.1.2-x86_64-unknown-linux-gnu.tar.gz
+          echo "7bb52a1f789d0591ab17daa468ca3a0cee5fde5a9e468aabee723626da050401  $RUNNER_TEMP/sure.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/sure.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 755 "$RUNNER_TEMP/sure-0.1.2-x86_64-unknown-linux-gnu/sure" /usr/local/bin/sure
+          sure --version
+
+      - name: Install Playwright browsers
+        working-directory: private/apps/desktop
+        run: npx playwright install chromium --with-deps
+
+      - name: Build renderer
+        working-directory: private/apps/desktop
+        run: npm run build -- --logLevel warn
+
+      - name: Generate config.json
+        shell: bash
+        env:
+          MIQI_E2E_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          MIQI_E2E_DEEPSEEK_API_BASE: ${{ secrets.DEEPSEEK_API_BASE }}
+          MIQI_E2E_BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}
+        run: |
+          mkdir -p ~/.forge
+          cat > ~/.forge/config.json << CONFEOF
+          {
+            "providers": {
+              "siliconflow": {
+                "apiKey": "$MIQI_E2E_DEEPSEEK_API_KEY",
+                "apiBase": "$MIQI_E2E_DEEPSEEK_API_BASE",
+                "extraHeaders": null
+              }
+            },
+            "agents": {
+              "defaults": {
+                "model": "deepseek-flash",
+                "maxTokens": 393216,
+                "temperature": 1,
+                "maxToolIterations": 10,
+                "runtime": "app_server"
+              },
+              "commandApproval": { "enabled": false }
+            },
+            "tools": {
+              "web": {
+                "search": {
+                  "provider": "brave",
+                  "apiKey": "$MIQI_E2E_BRAVE_API_KEY",
+                  "maxResults": 3
+                },
+                "fetch": { "provider": "builtin" }
+              },
+              "exec": { "timeout": 30, "envPassthrough": [] }
+            }
+          }
+          CONFEOF
+
+      - name: AI connectivity probe — fail fast if provider unreachable
+        working-directory: private/apps/desktop
+        run: |
+          xvfb-run --auto-servernum \
+            npx playwright test --config=playwright.config.ts --project=electron \
+            --grep "AI Connectivity" --reporter=list
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+
+      - name: Assert QRAFT secrets are present
+        env:
+          QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
+          QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
+        run: |
+          if [ -z "$QRAFT_PHONE" ] || [ -z "$QRAFT_PASSWORD" ]; then
+            echo "::error::QRAFT_PHONE/QRAFT_PASSWORD secrets 缺失——云端登录用例会被跳过，按失败处理"
+            exit 1
+          fi
+
+      - name: Preflight — QRAFT authorize reachable via primary or backup domain
+        working-directory: private/apps/desktop
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -uo pipefail
+          check() {
+            local base="$1" out code loc
+            out=$(curl -sS --max-time 20 -o "$RUNNER_TEMP/qraft-authz-body.txt" -w '%{http_code} %{redirect_url}' \
+              "$base/oauth2/authorize?response_type=code&client_id=miqi&scope=openid,userinfo,oidc&redirect_uri=http%3A%2F%2Flocalhost%3A38000%2Fcallback" \
+              2>/dev/null || echo '000 ')
+            code=${out%% *}; loc=${out#* }
+            echo "authorize $base -> HTTP $code ${loc:0:100}"
+            [ "$code" = "302" ] && [[ "$loc" == *"/login"* ]]
+          }
+          PRIMARY=$(node -e "const s=require('fs').readFileSync('src/main/qraft/types.ts','utf8');const m=s.match(/prod:\s*\{[^}]*baseUrl:\s*'([^']+)'/);process.stdout.write(m?m[1]:'')" 2>/dev/null || true)
+          echo "configured primary: ${PRIMARY:-<无法解析>}"
+          OK=0
+          for BASE in "https://www.miqroera.com/api" "https://www.miqroforge.com/api"; do
+            if check "$BASE"; then OK=1; fi
+          done
+          if [ "$OK" = "0" ]; then
+            echo "::warning::QRAFT 主/备域名的 authorize 都未 302 到登录页，客户端 failover 可能无法恢复浏览器登录"
+          fi
+
+      - name: Run Electron E2E
+        working-directory: private/apps/desktop
+        timeout-minutes: 50
+        run: |
+          xvfb-run --auto-servernum \
+            npx playwright test --config=playwright.config.ts --project=electron
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+          QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
+          QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
+          QRAFT_LIVE: '1'
+          QRAFT_PHONE_A: ${{ secrets.QRAFT_PHONE_A }}
+          QRAFT_PASSWORD_A: ${{ secrets.QRAFT_PASSWORD_A }}
+          QRAFT_PHONE_B: ${{ secrets.QRAFT_PHONE_B }}
+          QRAFT_PASSWORD_B: ${{ secrets.QRAFT_PASSWORD_B }}
