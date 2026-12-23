@@ -1,0 +1,168 @@
+name: dagmem tests
+
+# 私有仓 MiqroForge-Desktop 的 dagmem 测试在 public-board（公开仓）跑：
+# 私有仓托管 runner 自 2026-12-18 起被账户计费阻断，自托管 NUC 不再承接 PR 检查。
+# 用只读 deploy key 克隆私有仓指定分支/标签，再按私有仓 dagmem-tests.yml 的同一
+# 流程：取钉死 SHA 的 JJJY9/dagmem（需要本仓 secret DAGMEM_READ_TOKEN）→ 构建 →
+# 跑 dagmem 自身验收（9 组，junit 守卫 0 skip）→ 跑 MiQi 侧四条 dagmem 测试。
+# 触发方式：维护者手动 workflow_dispatch（输入私有仓分支或标签）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
+        required: true
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dagmem-tests-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dagmem-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      DAGMEM_REPO: https://github.com/JJJY9/dagmem.git
+      # 与私有仓 .github/dagmem-pin.json 的 commit 由
+      # tests/runtime/test_dagmem_pin_consistency.py 强制一致。
+      DAGMEM_PIN_SHA: 42000ed047ec58bb4ea4f5cc8a50b288791b983f
+    steps:
+      - name: Clone private repo with deploy key
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$PRIVATE_REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build dagmem (pinned revision)
+        working-directory: private
+        env:
+          DAGMEM_READ_TOKEN: ${{ secrets.DAGMEM_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DAGMEM_READ_TOKEN:-}" ]; then
+            echo "::error::缺少 secret DAGMEM_READ_TOKEN——clone 私有仓库 JJJY9/dagmem 需要只读 PAT（fine-grained，Contents: Read）；请在 public-board 仓库 Secrets 中配置"
+            exit 1
+          fi
+          B64=$(printf 'x-access-token:%s' "$DAGMEM_READ_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$B64"
+          git init -q dagmem-src
+          cd dagmem-src
+          git config "http.https://github.com/.extraheader" "AUTHORIZATION: basic $B64"
+          git fetch -q --depth 1 "$DAGMEM_REPO" "$DAGMEM_PIN_SHA"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$DAGMEM_PIN_SHA"
+          cargo build --release
+          echo "DAGMEM_BIN=$GITHUB_WORKSPACE/private/dagmem-src/target/release/dagmem" >> "$GITHUB_ENV"
+        timeout-minutes: 20
+
+      - name: dagmem acceptance tests (each directory separately — conftest.py collides)
+        working-directory: private/dagmem-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/dagmem-venv"
+          PY="$RUNNER_TEMP/dagmem-venv/bin/python"
+          "$PY" -m pip install -q --upgrade pip
+          # 钉 mcp==1.30.0 与 dag-mem 自己的 CI 一致：后续版本改过 Tool.inputSchema。
+          "$PY" -m pip install -q "pytest>=8" "mcp==1.30.0" "anyio>=4"
+          mkdir -p "$RUNNER_TEMP/junit"
+          export DAGMEM_BIN="$(pwd)/target/release/dagmem"
+          "$PY" -m pytest acceptance/phase1 -q --junitxml="$RUNNER_TEMP/junit/phase1.xml"
+          DAGMEM_DURABILITY=fast "$PY" -m pytest acceptance/phase1_1 -q --junitxml="$RUNNER_TEMP/junit/phase1_1.xml"
+          "$PY" -m pytest acceptance/phase1_2 -q --junitxml="$RUNNER_TEMP/junit/phase1_2.xml"
+          "$PY" -m pytest acceptance/phase1_3 -q --junitxml="$RUNNER_TEMP/junit/phase1_3.xml"
+          "$PY" -m pytest acceptance/phase2_0 -q --junitxml="$RUNNER_TEMP/junit/phase2_0.xml"
+          "$PY" -m pytest acceptance/phase2_1 -q --junitxml="$RUNNER_TEMP/junit/phase2_1.xml"
+          "$PY" -m pytest acceptance/phase2_2 -q --junitxml="$RUNNER_TEMP/junit/phase2_2.xml"
+          "$PY" -m pytest acceptance/phase2_3 -q --junitxml="$RUNNER_TEMP/junit/phase2_3.xml"
+          "$PY" -m pytest tests/test_mcp_http.py -q --junitxml="$RUNNER_TEMP/junit/mcp_http.xml"
+        timeout-minutes: 30
+
+      - name: Guard — every suite ran and none skipped
+        working-directory: private
+        shell: bash
+        run: |
+          python - <<'PYEOF'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          expected = [
+              "phase1", "phase1_1", "phase1_2", "phase1_3",
+              "phase2_0", "phase2_1", "phase2_2", "phase2_3", "mcp_http",
+          ]
+          junit_dir = Path(os.environ["RUNNER_TEMP"]) / "junit"
+          bad = []
+          for name in expected:
+              report = junit_dir / f"{name}.xml"
+              if not report.exists():
+                  bad.append(f"{name}: missing junit report")
+                  continue
+              root = ET.parse(report).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+              counts = {
+                  key: sum(int(suite.get(key, 0)) for suite in suites)
+                  for key in ("tests", "skipped", "failures", "errors")
+              }
+              print(f"{name}: {counts}")
+              if counts["tests"] == 0 or counts["skipped"] or counts["failures"] or counts["errors"]:
+                  bad.append(name)
+          if bad:
+              sys.exit(f"dagmem gate failed: {', '.join(bad)}")
+          PYEOF
+
+      - name: Install MiQi test dependencies
+        working-directory: private
+        run: |
+          python -m pip install uv
+          uv sync --all-extras
+        timeout-minutes: 15
+
+      - name: MiQi-side dagmem MCP contract (pinned build)
+        working-directory: private
+        env:
+          DAGMEM_CONTRACT_REQUIRED: "1"
+        run: uv run pytest tests/runtime/test_dagmem_mcp_contract.py -q
+        timeout-minutes: 5
+
+      - name: MiQi-side dagmem tool-layer eval (pinned build)
+        working-directory: private
+        env:
+          DAGMEM_CONTRACT_REQUIRED: "1"
+        run: uv run pytest tests/runtime/test_dagmem_tool_eval.py -q
+        timeout-minutes: 10
+
+      - name: MiQi-side dagmem bridge handlers (pinned build, real CLI)
+        working-directory: private
+        env:
+          DAGMEM_CONTRACT_REQUIRED: "1"
+        run: uv run pytest tests/runtime/test_dagmem_handlers.py -q
+        timeout-minutes: 10
+
+      - name: Pin consistency (workflow / pin file / CI-COVERAGE)
+        working-directory: private
+        run: uv run pytest tests/runtime/test_dagmem_pin_consistency.py -q
+        timeout-minutes: 5

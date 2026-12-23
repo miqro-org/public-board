@@ -1,0 +1,334 @@
+name: SURE E2E
+
+# 私有仓 MiqroForge-Desktop 的 SURE E2E 在 public-board（公开仓）跑：
+# 私有仓托管 runner 自 2026-12-18 起被账户计费阻断，自托管 NUC 不再承接 PR 检查。
+# 用只读 deploy key 克隆私有仓指定分支/标签后，执行与私有仓 sure-e2e.yml 相同的
+# 步骤：应用侧准备 → 构建钉死 SHA 的 fork SURE（含 miqi）→ SURE CLI 契约 →
+# AI 连通性探针 → 真实账号登录 + 3 条 SURE E2E → skip 守卫（任何 skipped 判红）。
+# 触发方式：维护者手动 workflow_dispatch（输入私有仓分支或标签）。
+#
+# 不向公开仓上传失败 artifact：本套件含真实账号用例，公开仓 artifact 对所有人可见；
+# 失败详情只在本次 job 日志里（公开仓 job 日志本身也是公开的，spec 已关闭账号类用例
+# 的截图/录屏/trace）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
+        required: true
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sure-e2e-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sure-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # E2E 一律真实：app 的模型调用经 config.json 的 DeepSeek provider；
+      # SURE 的模型评估共用同一把 key（下面写入它的用户级配置）。
+      SURE_OPENAI_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      # 完整闭环用例（子代理修完 → 自动复核 → 发现项「已关闭」）显式启用。
+      MIQI_E2E_FULL_REPAIR: '1'
+
+    steps:
+      - name: Clone private repo with deploy key
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$PRIVATE_REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: private/apps/desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 与私有仓 .github/actions/e2e-app-setup 的 install-sure: false 同款：
+      # 本 job 用下面自建的含 miqi 的 fork 构建，这里不装官方 SURE。
+      - name: E2E app setup (deps + Playwright + renderer + config.json)
+        shell: bash
+        working-directory: private/apps/desktop
+        env:
+          MIQI_E2E_DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          MIQI_E2E_DEEPSEEK_API_BASE: ${{ secrets.DEEPSEEK_API_BASE }}
+          MIQI_E2E_BRAVE_API_KEY: ${{ secrets.BRAVE_API_KEY }}
+        run: |
+          npm ci
+          pip install uv
+          (cd ../.. && uv sync)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap xvfb
+          npx playwright install chromium --with-deps
+          npm run build -- --logLevel warn
+          mkdir -p ~/.forge
+          cat > ~/.forge/config.json << CONFEOF
+          {
+            "providers": {
+              "siliconflow": {
+                "apiKey": "$MIQI_E2E_DEEPSEEK_API_KEY",
+                "apiBase": "$MIQI_E2E_DEEPSEEK_API_BASE",
+                "extraHeaders": null
+              }
+            },
+            "agents": {
+              "defaults": {
+                "model": "deepseek-flash",
+                "maxTokens": 393216,
+                "temperature": 1,
+                "maxToolIterations": 10,
+                "runtime": "app_server"
+              },
+              "commandApproval": { "enabled": false }
+            },
+            "tools": {
+              "web": {
+                "search": {
+                  "provider": "brave",
+                  "apiKey": "$MIQI_E2E_BRAVE_API_KEY",
+                  "maxResults": 3
+                },
+                "fetch": { "provider": "builtin" }
+              },
+              "exec": { "timeout": 30, "envPassthrough": [] }
+            }
+          }
+          CONFEOF
+
+      - name: Build the fork SURE (pinned to the commit with miqi support)
+        working-directory: private
+        env:
+          # 与私有仓 sure-e2e.yml 同步的 fork 提交钉；升级时两处一起改。
+          SURE_FORK_SHA: b5b1bdb5a229084bdaec34ee4feee3de1cf0744c
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/sure-fork"
+          cd "$RUNNER_TEMP/sure-fork"
+          git remote add origin https://github.com/JJJY9/SURE.git
+          git fetch -q --depth 1 origin "$SURE_FORK_SHA"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SURE_FORK_SHA"
+          cargo build --release -p sure-cli
+          sudo install -m 755 target/release/sure /usr/local/bin/sure
+          sure --version
+          # 能力钉死：跑的不是含 miqi 的那份构建就直接红（桥接用例的前提）。
+          sure doctor | grep -F "miqi"
+        timeout-minutes: 35
+
+      - name: SURE CLI contract (pinned build)
+        working-directory: private
+        run: uv run pytest tests/runtime/test_sure_cli_contract.py -q
+        timeout-minutes: 10
+
+      - name: Write SURE user settings (model assessment runs for real)
+        working-directory: private
+        run: |
+          mkdir -p "$HOME/.config/SURE"
+          cat > "$HOME/.config/SURE/sure.yaml" << 'SUREEOF'
+          analysis:
+            provider: openai_compatible
+            endpoint: ${{ secrets.DEEPSEEK_API_BASE }}/chat/completions
+            model: deepseek-flash
+          SUREEOF
+
+      - name: AI connectivity probe — fail fast if provider unreachable
+        working-directory: private/apps/desktop
+        run: |
+          xvfb-run --auto-servernum \
+            npx playwright test --config=playwright.config.ts --project=electron \
+            --grep "AI Connectivity" --reporter=list
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+
+      - name: Assert QRAFT login secrets are present
+        env:
+          QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
+          QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
+        run: |
+          if [ -z "$QRAFT_PHONE" ] || [ -z "$QRAFT_PASSWORD" ]; then
+            echo "::error::QRAFT_PHONE/QRAFT_PASSWORD secrets 缺失——真实登录用例会被跳过，按失败处理"
+            exit 1
+          fi
+
+      - name: Preflight — QRAFT authorize reachable via primary or backup domain
+        working-directory: private
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          check() {
+            local base="$1" out code loc
+            out=$(curl -sS --max-time 20 -o "$RUNNER_TEMP/qraft-authz-body.txt" -w '%{http_code} %{redirect_url}' \
+              "$base/oauth2/authorize?response_type=code&client_id=miqi&scope=openid,userinfo,oidc&redirect_uri=http%3A%2F%2Flocalhost%3A38000%2Fcallback" \
+              2>/dev/null || echo '000 ')
+            code=${out%% *}; loc=${out#* }
+            echo "authorize $base -> HTTP $code ${loc:0:100}"
+            [ "$code" = "302" ] && [[ "$loc" == *"/login"* ]]
+          }
+          PRIMARY=$(node -e "const s=require('fs').readFileSync('apps/desktop/src/main/qraft/types.ts','utf8');const m=s.match(/prod:\s*\{[^}]*baseUrl:\s*'([^']+)'/);process.stdout.write(m?m[1]:'')" 2>/dev/null || true)
+          echo "configured primary: ${PRIMARY:-<无法解析>}"
+          OK=0
+          for BASE in "https://www.miqroera.com/api" "https://www.miqroforge.com/api"; do
+            if check "$BASE"; then OK=1; fi
+          done
+          if [ "$OK" = "0" ]; then
+            echo "::warning::QRAFT 主/备域名的 authorize 都未 302 到登录页，客户端 failover 可能无法恢复浏览器登录"
+          fi
+        timeout-minutes: 2
+
+      - name: Run SURE E2E (acceptance + dynamic checks + event bridge + acknowledge)
+        working-directory: private/apps/desktop
+        run: |
+          xvfb-run --auto-servernum \
+            npx playwright test \
+              tests/e2e/acceptance-page.spec.ts \
+              tests/e2e/sure-event-bridge.spec.ts \
+              tests/e2e/acceptance-acknowledge.spec.ts \
+              --config=playwright.config.ts --project=electron
+        timeout-minutes: 60
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+          # 失败诊断的前提：spec 的 afterAll 默认删掉临时 MIQI_HOME（连桥接日志
+          # 一起），下面那步就只剩空 glob 可 dump。留下它。
+          MIQI_E2E_KEEP_HOME: '1'
+          # 真实账号登录(生产环境)：acceptance 的登录段据此启用。
+          QRAFT_LIVE: '1'
+          QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
+          QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
+          # SURE ADR 0019：面板「接受此风险」的真实闭环。门与 spec 的 beforeAll
+          # 约定一致，该 spec 出现 skip 会被下面的守卫判红。
+          MIQI_E2E_ACKNOWLEDGE: '1'
+
+      - name: Dump bridge logs on failure (CI diagnostics)
+        if: failure()
+        working-directory: private
+        run: |
+          found=0
+          for d in "${TMPDIR:-}" "${RUNNER_TEMP:-}" /tmp; do
+            [ -n "$d" ] || continue
+            for f in "$d"/miqi-e2e-*/workspace/logs/bridge-*.log; do
+              [ -e "$f" ] || continue
+              found=1
+              echo "::group::bridge log: $f"
+              grep -nE "job event drain registered|drain error|作业事件 drain|sure\.fix\.start|Agent job .* failed|stalled at|_watch_stall" "$f" | tail -n 40 || true
+              echo "--- tail 200 ---"
+              tail -n 200 "$f"
+              echo "::endgroup::"
+            done
+          done
+          [ "$found" -eq 1 ] || echo "::warning::no bridge logs found to dump (MIQI_E2E_KEEP_HOME should be 1)"
+          for ctx in apps/desktop/test-results/*/error-context.md; do
+            [ -e "$ctx" ] || continue
+            echo "::group::error context: $ctx"
+            sed -n '1,260p' "$ctx"
+            echo "::endgroup::"
+          done
+
+      - name: Bridge ingest anomalies — always (flaky runs stay green, failure() never fires)
+        if: always()
+        working-directory: private
+        run: |
+          logs=0
+          hits_files=0
+          for d in "${TMPDIR:-}" "${RUNNER_TEMP:-}" /tmp; do
+            [ -n "$d" ] || continue
+            for f in "$d"/miqi-e2e-*/workspace/logs/bridge-*.log; do
+              [ -e "$f" ] || continue
+              logs=$((logs + 1))
+              hits=$(grep -E "SURE 事件队列已满|SURE hook ingest (失败|退出码 [0-9]+ \(未写入\))|SURE 事件队列排空超时" "$f" || true)
+              if [ -n "$hits" ]; then
+                hits_files=$((hits_files + 1))
+                echo "::group::bridge ingest anomalies: $f"
+                echo "$hits"
+                echo "::endgroup::"
+              fi
+            done
+          done
+          echo "bridge ingest anomalies: ${hits_files}/${logs} 个日志有异常行"
+          if [ "$logs" -eq 0 ]; then
+            echo "::warning::没有找到任何桥接日志（miqi-e2e-*/workspace/logs/bridge-*.log）——本次的「0 异常」不代表链路干净，只是没查到"
+          fi
+
+      - name: Guard — a skipped SURE test fails the job
+        if: always()
+        working-directory: private/apps/desktop
+        env:
+          # 确实可豁免的用例在此显式点名（逗号分隔、按标题子串匹配）；默认空。
+          SURE_E2E_SKIP_ALLOWLIST: ''
+        run: |
+          node - <<'GUARDEOF'
+          const fs = require('node:fs');
+          const reportPath = 'test-reports/results.json';
+          if (!fs.existsSync(reportPath)) {
+            console.error('::error::test-reports/results.json 不存在——SURE E2E 没有产出报告（按失败处理）');
+            process.exit(1);
+          }
+          const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+          const files = [
+            'acceptance-page.spec.ts',
+            'sure-event-bridge.spec.ts',
+            'acceptance-acknowledge.spec.ts',
+          ];
+          const allow = (process.env.SURE_E2E_SKIP_ALLOWLIST || '')
+            .split(',').map((s) => s.trim()).filter(Boolean);
+          const rows = [];
+          const walk = (suite) => {
+            for (const spec of suite.specs || []) {
+              const file = spec.file || suite.file || '';
+              if (!files.some((f) => file.endsWith(f))) continue;
+              for (const test of spec.tests || []) {
+                rows.push({
+                  file: file.split(/[\\/]/).pop(),
+                  title: spec.title,
+                  status: test.status,
+                });
+              }
+            }
+            for (const child of suite.suites || []) walk(child);
+          };
+          for (const suite of report.suites || []) walk(suite);
+          const seen = new Set(rows.map((row) => row.file));
+          const missing = files.filter((f) => !seen.has(f));
+          if (missing.length > 0) {
+            console.error(
+              `::error::以下 spec 没有产出任何用例（未被收集/执行）——按失败处理：${missing.join(', ')}`
+            );
+            process.exit(1);
+          }
+          let bad = 0;
+          for (const row of rows) {
+            const skipped = row.status === 'skipped';
+            const exempt = skipped && allow.some((a) => row.title.includes(a));
+            const mark = skipped ? (exempt ? 'SKIP(whitelisted)' : 'SKIP(FAIL)') : row.status.toUpperCase();
+            console.log(`${mark.padEnd(16)} ${row.file} :: ${row.title}`);
+            if (skipped && !exempt) bad += 1;
+          }
+          if (bad > 0) {
+            console.error(`::error::SURE E2E 有 ${bad} 条用例被跳过——按失败处理（前置就绪是硬前提，不允许 skip 绿）`);
+            process.exit(1);
+          }
+          console.log(`SURE E2E: ${rows.length} 条用例，0 skip`);
+          GUARDEOF

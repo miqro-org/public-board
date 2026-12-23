@@ -1,0 +1,61 @@
+name: Format Check (prettier)
+
+# 私有仓 MiqroForge-Desktop 的 prettier 格式检查在 public-board（公开仓）跑：
+# 私有仓托管 runner 自 2026-12-18 起被账户计费阻断，自托管 NUC 不再承接 PR 检查。
+# 用只读 deploy key 克隆私有仓指定分支/标签后执行与私有仓 format-check.yml 相同的
+# prettier 检查（改动两边同步）。
+# 触发方式：维护者手动 workflow_dispatch（输入私有仓分支或标签）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓 MiqroForge-Desktop 的分支或标签'
+        required: true
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: format-check-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Clone private repo with deploy key
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$PRIVATE_REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git private
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: private/apps/desktop/package-lock.json
+
+      # 只跑 prettier，不装整个依赖树：npm ci 连 Electron 一起装要 60–90 秒，
+      # 这里只需要一个二进制。版本从 package.json 读，和 `npm run format:check` 保持一致。
+      - name: Check formatting (prettier)
+        working-directory: private/apps/desktop
+        run: |
+          VERSION=$(node -p "require('./package.json').devDependencies.prettier")
+          npx --yes "prettier@$VERSION" --check \
+            "src/**/*.{ts,tsx}" "tests/**/*.{ts,tsx}" \
+            "*.{ts,mjs,cjs,js}" "scripts/*.{js,mjs,cjs}" \
+            "package.json" "tsconfig*.json"
