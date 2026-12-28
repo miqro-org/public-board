@@ -26,7 +26,8 @@ permissions:
 
 concurrency:
   group: build-installers-${{ inputs.tag }}
-  cancel-in-progress: true
+  # 同一 tag 的重跑不取消在途构建/上传：中途取消可能留下半套资产或未发布的草稿。
+  cancel-in-progress: false
 
 jobs:
   unit-tests:
@@ -272,6 +273,7 @@ jobs:
             private/dist-new/*.msi
             private/dist-new/*.zip
             private/dist-new/*.dmg
+            private/dist-new/*.blockmap
             private/dist-new/latest*.yml
 
       - name: Remove temp demo token
@@ -285,53 +287,159 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Checkout public-board scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Download installers
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create or refresh public release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          PRERELEASE: ${{ inputs.prerelease }}
+      # GitHub Release 会把文件名里的空格替换成点号；上传前先统一规范化，
+      # 保证本地校验、--clobber 匹配与远端资产名一致。
+      - name: Normalize artifact names
+        shell: bash
         run: |
           set -euo pipefail
-          NOTES=$(printf '公开镜像：本页仅提供内部构建的安装包下载。安装包内置演示回退账号，安装后可直接体验「我的任务」上传成果。\n\n**Windows（x64）**\n- `MiQroForge.Desktop.Setup.<版本>.exe`：NSIS 安装版（推荐；按用户安装，无需管理员权限，可自定义安装目录，支持自动更新）。\n- `MiQroForge.Desktop.<版本>.exe`：便携版（免安装，双击直接运行，不支持自动更新）。\n- `MiQroForge.Desktop.<版本>.msi`：MSI 安装包（适合企业批量分发，不支持自动更新）。\n- `MiQroForge.Desktop-<版本>-win.zip`：ZIP 压缩包（解压后运行，不支持自动更新）。\n\n**macOS**\n- `MiQroForge.Desktop-<版本>-arm64.dmg`：Apple Silicon（M 系列芯片，包括 M1/M2/M3/M4/M5）磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-x64.dmg`：Intel 芯片磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-arm64-mac.zip`：Apple Silicon 压缩包（解压后运行）。\n- `MiQroForge.Desktop-<版本>-x64-mac.zip`：Intel 芯片压缩包（解压后运行）。\n\n**说明**\n- `latest.yml` / `latest-mac.yml` 是应用自动更新使用的元数据，普通用户无需手动下载。\n- GitHub 自动生成的 Source code（zip/tar.gz）是源码归档，不是安装包。\n- 当前 macOS 安装包未签名/公证；首次打开若提示无法验证开发者，请在「系统设置 → 隐私与安全性」中允许打开。')
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "release exists; keeping existing notes"
-          else
-            args=(--repo "${{ github.repository }}" --target main --title "$TAG" --notes "$NOTES")
-            if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
-            gh release create "$TAG" "${args[@]}"
-          fi
-          # GitHub Release 会把文件名里的空格替换成点号；上传前先统一规范化，
-          # 保证 --clobber 能匹配已有资产，也避免重跑时出现两套命名。
           for path in dist/*; do
+            [ -f "$path" ] || continue
             base=$(basename "$path")
             normalized=${base// /.}
             if [ "$normalized" != "$base" ]; then
               mv "$path" "$(dirname "$path")/$normalized"
             fi
           done
-          # 大文件上传偶尔会遇到 GitHub HTTP 408/超时，逐个文件重试。
-          for file in dist/*; do
-            [ -f "$file" ] || continue
-            uploaded=0
+          ls -lh dist
+
+      - name: Verify downloaded artifacts before publishing
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python scripts/verify_artifacts.py dist --target release --tag "$TAG"
+
+      - name: Create or refresh public release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES=$(printf '公开镜像：本页仅提供内部构建的安装包下载。安装包内置演示回退账号，安装后可直接体验「我的任务」上传成果。\n\n**Windows（x64）**\n- `MiQroForge.Desktop.Setup.<版本>.exe`：NSIS 安装版（推荐；按用户安装，无需管理员权限，可自定义安装目录，支持自动更新）。\n- `MiQroForge.Desktop.<版本>.exe`：便携版（免安装，双击直接运行，支持应用内自动更新）。\n- `MiQroForge.Desktop.<版本>.msi`：MSI 安装包（适合企业批量分发，不支持自动更新）。\n- `MiQroForge.Desktop-<版本>-win.zip`：ZIP 压缩包（解压后运行，不支持自动更新）。\n\n**macOS**\n- `MiQroForge.Desktop-<版本>-arm64.dmg`：Apple Silicon（M 系列芯片，包括 M1/M2/M3/M4/M5）磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-x64.dmg`：Intel 芯片磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-arm64-mac.zip`：Apple Silicon 压缩包（解压后运行）。\n- `MiQroForge.Desktop-<版本>-x64-mac.zip`：Intel 芯片压缩包（解压后运行）。\n\n**说明**\n- `latest.yml` / `latest-portable.yml` / `latest-mac.yml` 是应用自动更新使用的元数据，普通用户无需手动下载。\n- GitHub 自动生成的 Source code（zip/tar.gz）是源码归档，不是安装包。\n- 当前 macOS 安装包未签名/公证；首次打开若提示无法验证开发者，请在「系统设置 → 隐私与安全性」中允许打开。')
+          # 先建草稿（已存在则只刷新说明，保持当前草稿/发布状态），等资产上传
+          # 并校验通过后再取消草稿，避免公开主源出现指向空资产的 404 窗口。
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "release exists; refreshing notes"
+            gh release edit "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes "$NOTES"
+          else
+            echo "creating draft release $TAG"
+            gh release create "$TAG" --repo "${{ github.repository }}" --draft --target main \
+              --title "$TAG" --notes "$NOTES"
+          fi
+
+          upload_asset() {
+            local file="$1"
+            [ -f "$file" ] || return 0
+            local name attempt
+            name=$(basename "$file")
             for attempt in 1 2 3; do
               if gh release upload "$TAG" "$file" --repo "${{ github.repository }}" --clobber; then
-                uploaded=1
-                break
+                echo "uploaded: $name"
+                return 0
               fi
-              echo "::warning::upload attempt $attempt failed for $file; retrying" >&2
+              echo "::warning::upload attempt $attempt failed for $name; retrying" >&2
               sleep $((attempt * 15))
             done
-            if [ "$uploaded" -ne 1 ]; then
-              echo "::error::failed to upload $file after 3 attempts" >&2
-              exit 1
-            fi
+            echo "::error::failed to upload $name after 3 attempts" >&2
+            return 1
+          }
+          shopt -s nullglob
+          # 先传安装包与 blockmap，更新元数据（latest*.yml）最后传
+          for file in dist/*.exe dist/*.msi dist/*.zip dist/*.dmg dist/*.blockmap; do
+            upload_asset "$file"
           done
+          for file in dist/latest-portable.yml dist/latest.yml dist/latest-mac.yml; do
+            upload_asset "$file"
+          done
+
+      - name: Verify uploaded release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "${{ github.repository }}" --json assets > remote-assets.json
+          python3 - dist remote-assets.json <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          remote = {a["name"]: a for a in json.loads(pathlib.Path(sys.argv[2]).read_text())["assets"]}
+          files = sorted(p for p in root.iterdir() if p.is_file())
+          errors = []
+          for path in files:
+              asset = remote.get(path.name)
+              if asset is None:
+                  errors.append(f"缺少远端资产：{path.name}")
+                  continue
+              if asset.get("state") != "uploaded":
+                  errors.append(f"资产未完成上传：{path.name} ({asset.get('state')})")
+              if asset.get("size") != path.stat().st_size:
+                  errors.append(
+                      f"资产大小不一致：{path.name} ({asset.get('size')} != {path.stat().st_size})"
+                  )
+              digest = asset.get("digest") or ""
+              if digest.startswith("sha256:"):
+                  hasher = hashlib.sha256()
+                  with path.open("rb") as handle:
+                      for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                          hasher.update(chunk)
+                  if digest != f"sha256:{hasher.hexdigest()}":
+                      errors.append(f"资产 sha256 不一致：{path.name}")
+          names = {path.name for path in files}
+          for required in ("latest.yml", "latest-mac.yml"):
+              if required not in names:
+                  errors.append(f"缺少必需元数据：{required}")
+          if "latest-portable.yml" not in names:
+              print("::warning::本次构建不包含 latest-portable.yml（旧 ref 没有生成便携版更新清单）")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              raise SystemExit(1)
+          print(f"verified {len(files)} uploaded release assets")
+          PY
+
+      - name: Publish draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          IS_DRAFT=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft')
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "release $TAG already published; keeping published state"
+            exit 0
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --repo "${{ github.repository }}" \
+              --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --repo "${{ github.repository }}" \
+              --draft=false --prerelease=false --latest
+          fi
+          echo "published $TAG (prerelease=$PRERELEASE)"
 
   verify-release:
     name: verify-published-release
