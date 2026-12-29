@@ -325,6 +325,38 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: python scripts/verify_artifacts.py dist --target release --tag "$TAG"
 
+      - name: Prepare release update notes
+        shell: bash
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
+          REF: ${{ inputs.ref }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}" > "$HOME/.ssh/private_repo"
+          chmod 600 "$HOME/.ssh/private_repo"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/private_repo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth 1 --branch "$REF" \
+            git@github.com:miqro-org/MiqroForge-Desktop.git notes-src
+          VERSION="${TAG#v}"
+          : > update-notes.md
+          if [ ! -f notes-src/scripts/extract_release_notes.py ]; then
+            echo "::warning::ref ${REF} 没有 extract_release_notes.py，跳过本次更新描述"
+          elif [ "$PRERELEASE" = "true" ]; then
+            python3 notes-src/scripts/extract_release_notes.py \
+              --changelog notes-src/CHANGELOG.md --version "$VERSION" --allow-missing > update-notes.md
+          else
+            python3 notes-src/scripts/extract_release_notes.py \
+              --changelog notes-src/CHANGELOG.md --version "$VERSION" > update-notes.md
+          fi
+          if [ -s update-notes.md ]; then
+            echo "release update notes:"
+            cat update-notes.md
+          fi
+
       - name: Create or refresh public release
         shell: bash
         env:
@@ -333,16 +365,21 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          NOTES=$(printf '公开镜像：本页仅提供内部构建的安装包下载。安装包内置演示回退账号，安装后可直接体验「我的任务」上传成果。\n\n**Windows（x64）**\n- `MiQroForge.Desktop.Setup.<版本>.exe`：NSIS 安装版（推荐；按用户安装，无需管理员权限，可自定义安装目录，支持自动更新）。\n- `MiQroForge.Desktop.<版本>.exe`：便携版（免安装，双击直接运行，支持应用内自动更新）。\n- `MiQroForge.Desktop.<版本>.msi`：MSI 安装包（适合企业批量分发，不支持自动更新）。\n- `MiQroForge.Desktop-<版本>-win.zip`：ZIP 压缩包（解压后运行，不支持自动更新）。\n\n**macOS**\n- `MiQroForge.Desktop-<版本>-arm64.dmg`：Apple Silicon（M 系列芯片，包括 M1/M2/M3/M4/M5）磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-x64.dmg`：Intel 芯片磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-arm64-mac.zip`：Apple Silicon 压缩包（解压后运行）。\n- `MiQroForge.Desktop-<版本>-x64-mac.zip`：Intel 芯片压缩包（解压后运行）。\n\n**说明**\n- `latest.yml` / `latest-portable.yml` / `latest-mac.yml` 是应用自动更新使用的元数据，普通用户无需手动下载。\n- GitHub 自动生成的 Source code（zip/tar.gz）是源码归档，不是安装包。\n- 当前 macOS 安装包未签名/公证；首次打开若提示无法验证开发者，请在「系统设置 → 隐私与安全性」中允许打开。')
+          DOWNLOAD_NOTES=$(printf '公开镜像：本页仅提供内部构建的安装包下载。安装包内置演示回退账号，安装后可直接体验「我的任务」上传成果。\n\n**Windows（x64）**\n- `MiQroForge.Desktop.Setup.<版本>.exe`：NSIS 安装版（推荐；按用户安装，无需管理员权限，可自定义安装目录，支持自动更新）。\n- `MiQroForge.Desktop.<版本>.exe`：便携版（免安装，双击直接运行，支持应用内自动更新）。\n- `MiQroForge.Desktop.<版本>.msi`：MSI 安装包（适合企业批量分发，不支持自动更新）。\n- `MiQroForge.Desktop-<版本>-win.zip`：ZIP 压缩包（解压后运行，不支持自动更新）。\n\n**macOS**\n- `MiQroForge.Desktop-<版本>-arm64.dmg`：Apple Silicon（M 系列芯片，包括 M1/M2/M3/M4/M5）磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-x64.dmg`：Intel 芯片磁盘镜像（推荐）。\n- `MiQroForge.Desktop-<版本>-arm64-mac.zip`：Apple Silicon 压缩包（解压后运行）。\n- `MiQroForge.Desktop-<版本>-x64-mac.zip`：Intel 芯片压缩包（解压后运行）。\n\n**说明**\n- `latest.yml` / `latest-portable.yml` / `latest-mac.yml` 是应用自动更新使用的元数据，普通用户无需手动下载。\n- GitHub 自动生成的 Source code（zip/tar.gz）是源码归档，不是安装包。\n- 当前 macOS 安装包未签名/公证；首次打开若提示无法验证开发者，请在「系统设置 → 隐私与安全性」中允许打开。')
+          if [ -s update-notes.md ]; then
+            printf '%s\n\n---\n\n%s\n' "$(cat update-notes.md)" "$DOWNLOAD_NOTES" > release-notes.md
+          else
+            printf '%s\n' "$DOWNLOAD_NOTES" > release-notes.md
+          fi
           # 先建草稿（已存在则只刷新说明，保持当前草稿/发布状态），等资产上传
           # 并校验通过后再取消草稿，避免公开主源出现指向空资产的 404 窗口。
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "release exists; refreshing notes"
-            gh release edit "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes "$NOTES"
+            gh release edit "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes-file release-notes.md
           else
             echo "creating draft release $TAG"
             gh release create "$TAG" --repo "${{ github.repository }}" --draft --target main \
-              --title "$TAG" --notes "$NOTES"
+              --title "$TAG" --notes-file release-notes.md
           fi
 
           upload_asset() {
