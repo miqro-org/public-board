@@ -3,7 +3,9 @@ name: Build Installers
 # 在 public-board（公开仓）里用只读 deploy key 克隆私有仓 MiQroForge-Desktop，
 # 在 GitHub Actions 上构建 Windows / macOS 全部安装包，并发布到本仓的 Release。
 # 公开仓的 Actions 分钟数不占用私有仓额度。
-# 安装包必须内置演示回退账号（QRAFT_DEMO_TOKEN_JSON secret 注入，缺少直接失败）。
+# 安装包必须内置演示回退账号（QRAFT_DEMO_TOKEN_JSON secret 注入，缺少直接失败）
+# 与内置测试站账号（QRAFT_FORGETEST_PHONE / QRAFT_FORGETEST_PASSWORD secret 注入，
+# 缺少直接失败；装在 resources/qraft-test-account，启动时自动登录测试环境）。
 
 on:
   workflow_dispatch:
@@ -124,11 +126,27 @@ jobs:
             echo "MIQI_QRAFT_DEMO_BASE_URL=http://192.168.40.70:8000/api"
           } >> "$GITHUB_ENV"
 
+      # 内置测试站账号（forge-test）凭据缺失时直接失败，避免产出不带内置测试站账号的安装包。
+      # 凭据只在下面构建步骤的 env 里注入，由 prepare-qraft-test-account.mjs 打进
+      # resources/qraft-test-account/account.json；不写进 GITHUB_ENV，后续步骤读不到明文。
+      - name: Assert built-in test account secrets are present
+        shell: bash
+        env:
+          TEST_ACCOUNT_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
+          TEST_ACCOUNT_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
+        run: |
+          if [ -z "${TEST_ACCOUNT_PHONE:-}" ] || [ -z "${TEST_ACCOUNT_PASSWORD:-}" ]; then
+            echo "::error title=内置测试站账号未配置::缺少 secret QRAFT_FORGETEST_PHONE / QRAFT_FORGETEST_PASSWORD，拒绝构建不带内置测试站账号的安装包" >&2
+            exit 1
+          fi
+
       - name: Build Windows installers
         if: matrix.target == 'win'
         working-directory: private/apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          MIQI_QRAFT_TEST_ACCOUNT_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
+          MIQI_QRAFT_TEST_ACCOUNT_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
         run: npm run build:win
 
       - name: Build macOS installers
@@ -136,6 +154,8 @@ jobs:
         working-directory: private/apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          MIQI_QRAFT_TEST_ACCOUNT_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
+          MIQI_QRAFT_TEST_ACCOUNT_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
         run: npm run build:mac
 
       # 更新元数据门禁：latest*.yml 的名称、sha512、size 必须与磁盘产物逐字节一致。
@@ -175,6 +195,7 @@ jobs:
             test -f "$app/Contents/Resources/qraft-demo/qraft-post-fallback-token.json"
             test -f "$app/Contents/Resources/qraft-demo/qraft-post-fallback.json"
             test -f "$app/Contents/Resources/qraft-demo/config.json"
+            test -f "$app/Contents/Resources/qraft-test-account/account.json"
             cleanup
             trap - EXIT
             echo "dmg contents verified: $dmg"
@@ -209,6 +230,7 @@ jobs:
               'resources/qraft-demo/qraft-post-fallback-token.json',
               'resources/qraft-demo/qraft-post-fallback.json',
               'resources/qraft-demo/config.json',
+              'resources/qraft-test-account/account.json',
           ):
               if not os.path.isfile(os.path.join(target, rel)):
                   raise SystemExit(f'installed resource missing: {rel}')
@@ -232,6 +254,25 @@ jobs:
           fi
           npx playwright test --config=playwright.config.ts --project=electron \
             tests/e2e/packaged-demo-fallback.spec.ts --reporter=list
+
+      # 打包版 E2E（Windows）：启动安装后的可执行文件，校验安装包内置测试站账号
+      # 资源存在，且不做任何登录操作即自动登录测试环境（forge-test）并展示测试站任务。
+      - name: Run packaged built-in account E2E (Windows)
+        if: matrix.target == 'win'
+        shell: bash
+        timeout-minutes: 15
+        working-directory: private/apps/desktop
+        env:
+          MIQI_PACKAGED_APP_DIR: ${{ runner.temp }}/packaged-win
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+        run: |
+          set -euo pipefail
+          if [ ! -f tests/e2e/packaged-builtin-account.spec.ts ]; then
+            echo "::warning::private ref 不包含 packaged-builtin-account.spec.ts，跳过打包版内置测试站账号 E2E"
+            exit 0
+          fi
+          npx playwright test --config=playwright.config.ts --project=electron \
+            tests/e2e/packaged-builtin-account.spec.ts --reporter=list
 
       # 打包版 E2E（macOS）：按运行机架构解压对应的 mac zip，真实启动 .app。
       - name: Run packaged demo fallback E2E (macOS)
@@ -262,6 +303,37 @@ jobs:
           export MIQI_PACKAGED_APP_DIR="$target"
           npx playwright test --config=playwright.config.ts --project=electron \
             tests/e2e/packaged-demo-fallback.spec.ts --reporter=list
+
+      # 打包版 E2E（macOS）：复用上一步解压的 .app，验证内置测试站账号自动登录。
+      - name: Run packaged built-in account E2E (macOS)
+        if: matrix.target == 'mac'
+        shell: bash
+        timeout-minutes: 15
+        working-directory: private/apps/desktop
+        env:
+          PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+        run: |
+          set -euo pipefail
+          if [ ! -f tests/e2e/packaged-builtin-account.spec.ts ]; then
+            echo "::warning::private ref 不包含 packaged-builtin-account.spec.ts，跳过打包版内置测试站账号 E2E"
+            exit 0
+          fi
+          target="$RUNNER_TEMP/packaged-mac"
+          if [ ! -d "$target" ]; then
+            arch=$(uname -m)
+            case "$arch" in
+              arm64) suffix=arm64 ;;
+              x86_64) suffix=x64 ;;
+              *) echo "unsupported macOS arch: $arch" >&2; exit 1 ;;
+            esac
+            zip_file=$(ls ../../dist-new/*-${suffix}-mac.zip)
+            mkdir -p "$target"
+            ditto -x -k "$zip_file" "$target"
+            xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
+          fi
+          export MIQI_PACKAGED_APP_DIR="$target"
+          npx playwright test --config=playwright.config.ts --project=electron \
+            tests/e2e/packaged-builtin-account.spec.ts --reporter=list
 
       - name: Upload installers as workflow artifacts
         uses: actions/upload-artifact@v4

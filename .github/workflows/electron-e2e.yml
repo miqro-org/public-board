@@ -138,9 +138,15 @@ jobs:
         env:
           QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
           QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
+          QRAFT_FORGETEST_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
+          QRAFT_FORGETEST_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
         run: |
           if [ -z "$QRAFT_PHONE" ] || [ -z "$QRAFT_PASSWORD" ]; then
             echo "::error::QRAFT_PHONE/QRAFT_PASSWORD secrets 缺失——云端登录用例会被跳过，按失败处理"
+            exit 1
+          fi
+          if [ -z "$QRAFT_FORGETEST_PHONE" ] || [ -z "$QRAFT_FORGETEST_PASSWORD" ]; then
+            echo "::error::QRAFT_FORGETEST_PHONE/QRAFT_FORGETEST_PASSWORD secrets 缺失——内置测试站账号用例会被跳过，按失败处理"
             exit 1
           fi
 
@@ -184,3 +190,7 @@ jobs:
           QRAFT_PASSWORD_A: ${{ secrets.QRAFT_PASSWORD_A }}
           QRAFT_PHONE_B: ${{ secrets.QRAFT_PHONE_B }}
           QRAFT_PASSWORD_B: ${{ secrets.QRAFT_PASSWORD_B }}
+          # 内置测试站账号用例（my-tasks-builtin-account）：开发测试站 forge-test 凭据，
+          # 用于暂存内置账号资源并验证启动自动登录；spec 自己关闭录屏/截图/追踪。
+          QRAFT_FORGETEST_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
+          QRAFT_FORGETEST_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
