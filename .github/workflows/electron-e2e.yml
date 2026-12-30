@@ -18,6 +18,10 @@ on:
         description: '私有仓 MiqroForge-Desktop 的分支或标签'
         required: true
         default: 'develop'
+      grep:
+        description: '只跑匹配的用例（Playwright --grep；留空跑全量）'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -178,11 +182,9 @@ jobs:
       - name: Run Electron E2E
         working-directory: private/apps/desktop
         timeout-minutes: 50
-        run: |
-          xvfb-run --auto-servernum \
-            npx playwright test --config=playwright.config.ts --project=electron
         env:
           PLAYWRIGHT_SKIP_WEB_SERVER: '1'
+          E2E_GREP: ${{ inputs.grep }}
           QRAFT_PHONE: ${{ secrets.QRAFT_PHONE }}
           QRAFT_PASSWORD: ${{ secrets.QRAFT_PASSWORD }}
           QRAFT_LIVE: '1'
@@ -194,3 +196,8 @@ jobs:
           # 用于暂存内置账号资源并验证启动自动登录；spec 自己关闭录屏/截图/追踪。
           QRAFT_FORGETEST_PHONE: ${{ secrets.QRAFT_FORGETEST_PHONE }}
           QRAFT_FORGETEST_PASSWORD: ${{ secrets.QRAFT_FORGETEST_PASSWORD }}
+        run: |
+          ARGS=()
+          if [ -n "${E2E_GREP:-}" ]; then ARGS+=(--grep "$E2E_GREP"); fi
+          xvfb-run --auto-servernum \
+            npx playwright test --config=playwright.config.ts --project=electron "${ARGS[@]}"
